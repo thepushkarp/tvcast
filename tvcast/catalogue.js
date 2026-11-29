@@ -2,8 +2,8 @@
 function normalize(value) {
   return String(value || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
 }
-// US age ratings in increasing strictness, matching metadata.CERTIFICATIONS.
-const CERTIFICATIONS = ['G', 'PG', 'PG-13', 'R', 'NC-17'];
+// US age ratings in increasing strictness (movies + TV), matching metadata & series_metadata.
+const CERTIFICATIONS = ['G', 'TV-Y', 'TV-Y7', 'TV-G', 'PG', 'TV-PG', 'PG-13', 'TV-14', 'R', 'TV-MA', 'NC-17'];
 function defaultSortDescending(sort) { return sort === 'year' || sort === 'score'; }
 function movieAttention(movie) {
   const match = movie.match || {};
@@ -11,12 +11,13 @@ function movieAttention(movie) {
   const reasons = [];
   if (match.status === 'unmatched') reasons.push('Match needed');
   if (match.status === 'error' || match.error) reasons.push('Metadata unavailable');
-  if (movie.tmdb_id && !movie.poster) reasons.push('Poster missing');
+  if ((movie.tmdb_id || movie.mal_id) && !movie.poster) reasons.push('Poster missing');
   return reasons;
 }
-function selectMovies(movies, {query = '', sort = 'title', descending = defaultSortDescending(sort), genre = '', person = '', language = '', certification = '', collection = '', watched = 'all', attention = false} = {}) {
+function selectMovies(movies, {query = '', kind = '', sort = 'title', descending = defaultSortDescending(sort), genre = '', person = '', language = '', certification = '', collection = '', watched = 'all', attention = false} = {}) {
   query = normalize(query).trim();
   return movies.filter(m => (!query || normalize([m.title, m.file_title, m.original_title, m.year].join(' ')).includes(query))
+    && (!kind || kind === 'all' || (m.kind || 'movie') === kind)
     && (!genre || (m.genres || []).includes(genre))
     && (!person || [...(m.directors || []), ...(m.cast || [])].some(name => normalize(name).includes(normalize(person).trim())))
     && (!language || (m.languages || []).some(item => item.code === language))
@@ -109,4 +110,17 @@ function movieLinks(movie) {
       ? [{site:'wikipedia', label:'Wikipedia', href:movie.wikipedia_url}] : []),
   ];
 }
-if (typeof module !== 'undefined') module.exports = {CERTIFICATIONS, selectMovies, defaultSortDescending, groupMovies, browseCollection, playHistory, movieLinks, movieAttention};
+function seriesLinks(series) {
+  const query = encodeURIComponent([series.title || series.file_title, series.year].filter(Boolean).join(' '));
+  const imdb = typeof series.imdb_id === 'string' && /^tt\d+$/.test(series.imdb_id) ? series.imdb_id : null;
+  const tmdb = Number.isSafeInteger(series.tmdb_id) && series.tmdb_id > 0 ? series.tmdb_id : null;
+  const mal = Number.isSafeInteger(series.mal_id) && series.mal_id > 0 ? series.mal_id : null;
+  return [
+    {site:'imdb', label:imdb ? 'IMDb' : 'Search IMDb', href:imdb ? `https://www.imdb.com/title/${imdb}/` : `https://www.imdb.com/find/?q=${query}`},
+    {site:'tmdb', label:tmdb ? 'TMDB' : 'Search TMDB', href:tmdb ? `https://www.themoviedb.org/tv/${tmdb}` : `https://www.themoviedb.org/search/tv?query=${query}`},
+    {site:'mal', label:mal ? 'MyAnimeList' : 'Search MyAnimeList', href:mal ? `https://myanimelist.net/anime/${mal}` : `https://myanimelist.net/anime.php?q=${query}`},
+    ...(typeof series.wikipedia_url === 'string' && /^https:\/\/en\.wikipedia\.org\/wiki\/[^\s?#]+$/.test(series.wikipedia_url)
+      ? [{site:'wikipedia', label:'Wikipedia', href:series.wikipedia_url}] : []),
+  ];
+}
+if (typeof module !== 'undefined') module.exports = {CERTIFICATIONS, selectMovies, defaultSortDescending, groupMovies, browseCollection, playHistory, movieLinks, seriesLinks, movieAttention};

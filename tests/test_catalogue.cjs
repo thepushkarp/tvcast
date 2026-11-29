@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {selectMovies, defaultSortDescending, groupMovies, browseCollection, playHistory, movieLinks, movieAttention} = require('../tvcast/catalogue.js');
+const {selectMovies, defaultSortDescending, groupMovies, browseCollection, playHistory, movieLinks, seriesLinks, movieAttention} = require('../tvcast/catalogue.js');
 const movies = [
   {id:'a', title:'Éxample', file_title:'Original title', year:2001, file_runtime_s:7200, score:8, genres:['Drama'], watched:false},
   {id:'b', title:'Another', year:2002, file_runtime_s:5400, score:7, genres:['Comedy'], watched:true},
@@ -190,4 +190,26 @@ test('play history lists played movies newest first, without the one playing', (
   assert.deepEqual(playHistory(played).map(m => m.id), ['b', 'c', 'a']);
   assert.deepEqual(playHistory(played, 'b').map(m => m.id), ['c', 'a']);
   assert.deepEqual(playHistory(played, null, 2).map(m => m.id), ['b', 'c']);
+});
+test('combined library filters by media kind, TV age ratings, series attention, and builds safe series links', () => {
+  const combined = [
+    {id:'m1', kind:'movie', title:'Example Movie', year:2020, certification:'PG-13', score:7.5, watched:false},
+    {id:'s1', kind:'series', title:'Example Series', year:2024, certification:'TV-MA', score:null, mal_id:500, poster:null, match:{status:'matched'}, watched:false},
+    {id:'s2', kind:'series', title:'Matched Series', year:2022, certification:'TV-14', score:8.4, tmdb_id:10, poster:'/api/posters/tv-10', match:{status:'matched'}, watched:true},
+  ];
+  assert.deepEqual(selectMovies(combined, {kind:'series'}).map(x => x.id), ['s1', 's2']);
+  assert.deepEqual(selectMovies(combined, {kind:'movie'}).map(x => x.id), ['m1']);
+  assert.deepEqual(selectMovies(combined, {certification:'TV-MA'}).map(x => x.id), ['s1']);
+  assert.deepEqual(selectMovies(combined, {sort:'score'}).map(x => x.id), ['s2', 'm1', 's1']);
+  assert.deepEqual(movieAttention(combined[1]), ['Poster missing']);
+  assert.deepEqual(seriesLinks({title:'Example Anime', imdb_id:'tt1234567', tmdb_id:99, mal_id:500, wikipedia_url:'https://en.wikipedia.org/wiki/Example_Anime'}), [
+    {site:'imdb', label:'IMDb', href:'https://www.imdb.com/title/tt1234567/'},
+    {site:'tmdb', label:'TMDB', href:'https://www.themoviedb.org/tv/99'},
+    {site:'mal', label:'MyAnimeList', href:'https://myanimelist.net/anime/500'},
+    {site:'wikipedia', label:'Wikipedia', href:'https://en.wikipedia.org/wiki/Example_Anime'},
+  ]);
+  const fallback = seriesLinks({title:'A & B', year:2024, mal_id:-1, wikipedia_url:'javascript:alert(1)'});
+  assert.equal(fallback.length, 3);
+  assert.equal(fallback[1].href, 'https://www.themoviedb.org/search/tv?query=A%20%26%20B%202024');
+  assert.equal(fallback[2].href, 'https://myanimelist.net/anime.php?q=A%20%26%20B%202024');
 });

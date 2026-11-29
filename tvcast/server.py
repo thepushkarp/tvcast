@@ -208,6 +208,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.app.catalogue_movie(movie))
             except ValueError as e:
                 self._send_json(404, {"error": str(e)})
+        elif self.path.startswith("/api/series/"):
+            try:
+                series = self.app.library_series(self.path[len("/api/series/"):])
+                self._send_json(200, self.app.catalogue_series(series, include_seasons=True))
+            except ValueError as e:
+                self._send_json(404, {"error": str(e)})
         elif self.path.startswith("/api/posters/"):
             poster = self.app.metadata.poster(self.path[len("/api/posters/"):].split("?", 1)[0])
             if poster is None:

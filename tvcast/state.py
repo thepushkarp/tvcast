@@ -22,6 +22,7 @@ class State:
         # Resume points, keyed by absolute video path. Only save_progress sets "updated", so it is
         # the time the movie last played; the panel's history is ordered by it.
         self.data.setdefault("movies", {})
+        self.data.setdefault("series", {})  # TV/anime series metadata matches, keyed by canonical series key
         self.data.setdefault("probes", {})  # ffprobe summaries, keyed by absolute video path
         self.data.setdefault("tvs", {})  # every TV ever found, keyed by its UPnP device id
         self.data.pop("autoplay", None)
@@ -43,6 +44,15 @@ class State:
     def update_movie(self, path, **fields):
         with self.lock:
             self.data["movies"].setdefault(path, {}).update(fields)
+            self._write()
+
+    def series(self, key):
+        with self.lock:
+            return dict(self.data["series"].get(key, {}))
+
+    def update_series(self, key, **fields):
+        with self.lock:
+            self.data["series"].setdefault(key, {}).update(fields)
             self._write()
 
     def save_progress(self, path, position, duration, finished, updated):

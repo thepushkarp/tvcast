@@ -11,7 +11,8 @@ from http.server import ThreadingHTTPServer
 from unittest import mock
 
 from tvcast import app as appmod
-from tvcast.library import scan_library
+from tvcast import library as libmod
+from tvcast.library import group_series, scan_library
 from tvcast.server import PanelHandler
 from tvcast.state import State
 
@@ -191,6 +192,174 @@ class CatalogueTest(unittest.TestCase):
         req = urllib.request.Request(base + '/api/watched', data=json.dumps({'id': self.movie.id, 'watched': True}).encode(), headers={'X-TVCast': '1'})
         with urllib.request.urlopen(req) as r:
             self.assertEqual(json.load(r), {'ok': True})
+
+    def test_series_catalogue_detail_posters_watched_and_queue(self):
+        s1_dir = os.path.join(self.root, 'Example Show', 'Example Show S01 1080p BDRip')
+        s2_dir = os.path.join(self.root, 'Example Show', 'Example Show S02 1080p WEBRip')
+        os.makedirs(s1_dir)
+        os.makedirs(s2_dir)
+        ep1 = os.path.join(s1_dir, 'S01E01-Pilot [1234ABCD].mkv')
+        ep2 = os.path.join(s1_dir, 'S01E02-Second [5678EF01].mkv')
+        ep3 = os.path.join(s2_dir, '[GROUP] Romaji Show S2 - 01.mkv')
+        for p in (ep1, ep2, ep3):
+            with open(p, 'wb') as f:
+                f.write(b'fixture')
+        self.app.movies, _, _ = scan_library([self.root])
+        self.app.by_id = {m.id: m for m in self.app.movies}
+        self.app.series = group_series(self.app.movies)
+        self.app.series_by_id = {s.id: s for s in self.app.series}
+        self.assertEqual(len(self.app.series), 1)
+        series = self.app.series[0]
+        self.app.state.update_series(series.key, match={'provider': 'tmdb_tv', 'provider_id': 77, 'source': 'manual', 'status': 'matched'})
+        self.app.series_metadata.cache[('tmdb_tv', 77)] = {
+            'provider': 'tmdb_tv', 'tmdb_id': 77, 'imdb_id': 'tt7777777', 'title': 'Example Show',
+            'year': 2024, 'genres': ['Animation'], 'languages': [{'code': 'ja', 'name': 'Japanese'}],
+            'certification': 'TV-MA', 'mal_id': 888, 'mal_url': 'https://myanimelist.net/anime/888',
+            'mal_score': 7.5, 'mal_scored_by': 42000, 'studios': ['Studio One'],
+            'episodes': {'1:1': {'season': 1, 'episode': 1, 'title': 'The Beginning', 'overview': 'Ep1 plot', 'imdb_id': 'tt7777778'}},
+        }
+        self.app.metadata.ratings.values['tt7777777'] = [7.2, 3000]
+        self.app.metadata.ratings.values['tt7777778'] = [8.0, 200]
+        os.makedirs(self.app.metadata.directory, exist_ok=True)
+        with open(os.path.join(self.app.metadata.directory, 'tv-77.jpg'), 'wb') as f:
+            f.write(b'\xff\xd8\xffposter')
+        with open(os.path.join(self.app.metadata.directory, 'tv-77-s1-e1.jpg'), 'wb') as f:
+            f.write(b'\xff\xd8\xffstill')
+
+        cat = self.app.catalogue()
+        self.assertEqual(len(cat['library']), 1)  # standalone movie only
+        self.assertEqual(len(cat['series']), 1)
+        self.assertEqual(cat['folders'], [])  # series folder is not duplicated as a collection folder
+        s_card = cat['series'][0]
+        self.assertEqual((s_card['title'], s_card['season_count'], s_card['episode_count']), ('Example Show', 2, 3))
+        self.assertEqual((s_card['score'], s_card['mal_score']), (7.2, 7.5))
+        self.assertIn('/api/posters/tv-77', s_card['poster'])
+
+        detail = self.app.catalogue_series(series, include_seasons=True)
+        self.assertEqual([sec['season'] for sec in detail['seasons']], [1, 2])
+        self.assertEqual(detail['seasons'][0]['episodes'][0]['title'], 'S01E01 · The Beginning')
+        self.assertEqual(detail['seasons'][0]['episodes'][0]['score'], 8.0)
+        self.assertIn('/api/posters/tv-77-s1-e1', detail['seasons'][0]['episodes'][0]['still'])
+
+        ep_detail = self.app.catalogue_movie(series.episodes[0])
+        self.assertEqual((ep_detail['kind'], ep_detail['series_id'], ep_detail['series_title']), ('episode', series.id, 'Example Show'))
+
+        # Bulk watched + exact Undo via watched_batch.
+        res = self.app.control('series_watched', {'id': series.id, 'season': 1, 'watched': True})
+        self.assertEqual(len(res['previous']), 2)
+        self.assertEqual(self.app.catalogue_series(series)['watched_count'], 2)
+        self.app.control('watched_batch', {'updates': res['previous']})
+        self.assertEqual(self.app.catalogue_series(series)['watched_count'], 0)
+
+        # Queue season episodes in order.
+        queued = self.app.control('series_queue', {'id': series.id, 'season': 1, 'unwatched_only': True})
+        self.assertEqual(queued['added'], 2)
+        self.assertEqual([q['id'] for q in self.app.state.get('queue')], [series.episodes[0].id, series.episodes[1].id])
+
+        # HTTP endpoint for /api/series/<id> and /api/posters/tv-77-s1-e1.
+        handler = type('TestPanel', (PanelHandler,), {'app': self.app, 'log_message': lambda *args: None})
+        server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        port = server.server_port
+        self.app.panel_hosts = {'127.0.0.1:%d' % port}
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = 'http://127.0.0.1:%d' % port
+        with urllib.request.urlopen(base + '/api/series/' + series.id) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.load(r)['id'], series.id)
+        with urllib.request.urlopen(base + '/api/posters/tv-77-s1-e1') as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.read(), b'\xff\xd8\xffstill')
+
+    def test_delete_preview_and_delete_media_handles_folders_loose_files_series_and_guards(self):
+        release_dir = os.path.join(self.root, 'Release Film (2005)')
+        os.makedirs(release_dir)
+        rel_video = os.path.join(release_dir, 'release.film.2005.mkv')
+        rel_sub = os.path.join(release_dir, 'release.film.2005.srt')
+        shared_dir = os.path.join(self.root, 'Shared')
+        os.makedirs(shared_dir)
+        loose_a = os.path.join(shared_dir, 'One (2001).mp4')
+        loose_a_sub = os.path.join(shared_dir, 'One (2001).en.srt')
+        loose_b = os.path.join(shared_dir, 'Two (2002).mp4')
+        show_dir = os.path.join(self.root, 'Example Show')
+        s1_dir = os.path.join(show_dir, 'Example Show S01 1080p')
+        os.makedirs(s1_dir)
+        ep1 = os.path.join(s1_dir, 'S01E01.mkv')
+        ep2 = os.path.join(s1_dir, 'S01E02.mkv')
+        for p in (rel_video, rel_sub, loose_a, loose_a_sub, loose_b, ep1, ep2):
+            with open(p, 'wb') as f:
+                f.write(b'fixture')
+        self.app.movies, _, _ = scan_library([self.root])
+        self.app.by_id = {m.id: m for m in self.app.movies}
+        self.app.series = group_series(self.app.movies)
+        self.app.series_by_id = {s.id: s for s in self.app.series}
+        by_path = {m.path: m for m in self.app.movies}
+
+        # Requires explicit confirmation.
+        with self.assertRaisesRegex(ValueError, 'confirmation'):
+            self.app.control('delete_media', {'kind': 'movie', 'id': by_path[rel_video].id})
+
+        # Blocks deletion while currently playing.
+        self.app.current = mock.Mock(movie=by_path[rel_video])
+        with self.assertRaisesRegex(ValueError, 'currently playing'):
+            self.app.control('delete_preview', {'kind': 'movie', 'id': by_path[rel_video].id})
+        self.app.current = None
+
+        # Single-film release folder targets the whole folder.
+        preview = self.app.control('delete_preview', {'kind': 'movie', 'id': by_path[rel_video].id})
+        self.assertEqual(preview['targets'], [release_dir])
+
+        # Loose film in shared folder targets only itself and its matching subtitle.
+        loose_preview = self.app.control('delete_preview', {'kind': 'movie', 'id': by_path[loose_a].id})
+        self.assertEqual(set(loose_preview['targets']), {loose_a, loose_a_sub})
+
+        # Single episode targets only that episode file; series targets the whole show folder.
+        series = self.app.series[0]
+        ep_preview = self.app.control('delete_preview', {'kind': 'movie', 'id': by_path[ep1].id})
+        self.assertEqual(ep_preview['targets'], [ep1])
+        series_preview = self.app.control('delete_preview', {'kind': 'series', 'id': series.id})
+        self.assertEqual(series_preview['targets'], [show_dir])
+
+        # Verify macOS /usr/bin/trash invocation uses absolute paths without a literal '--' arg.
+        with mock.patch.object(libmod, 'TRASH', '/usr/bin/trash'), \
+             mock.patch.object(libmod.subprocess, 'run', return_value=mock.Mock(returncode=0, stderr='')) as run, \
+             mock.patch.object(self.app, 'request_scan'):
+            self.app.control('delete_media', {'kind': 'movie', 'id': by_path[rel_video].id, 'confirm': True})
+            self.assertEqual(run.call_args.args[0], ['/usr/bin/trash', '--stopOnError', os.path.abspath(release_dir)])
+        self.app.movies, _, _ = scan_library([self.root])
+        self.app.by_id = {m.id: m for m in self.app.movies}
+        self.app.series = group_series(self.app.movies)
+        self.app.series_by_id = {s.id: s for s in self.app.series}
+        by_path = {m.path: m for m in self.app.movies}
+
+        # Verify older-macOS NSFileManager fallback via osascript when /usr/bin/trash is absent.
+        with mock.patch.object(libmod, 'TRASH', None), \
+             mock.patch.object(libmod, 'OSASCRIPT', '/usr/bin/osascript'), \
+             mock.patch.object(libmod.subprocess, 'run', return_value=mock.Mock(returncode=0, stderr='')) as run, \
+             mock.patch.object(self.app, 'request_scan'):
+            self.app.control('delete_media', {'kind': 'movie', 'id': by_path[rel_video].id, 'confirm': True})
+            self.assertEqual(run.call_args.args[0][:4], ['/usr/bin/osascript', '-l', 'JavaScript', '-e'])
+            self.assertEqual(run.call_args.args[0][-1], os.path.abspath(release_dir))
+        self.app.movies, _, _ = scan_library([self.root])
+        self.app.by_id = {m.id: m for m in self.app.movies}
+        self.app.series = group_series(self.app.movies)
+        self.app.series_by_id = {s.id: s for s in self.app.series}
+        by_path = {m.path: m for m in self.app.movies}
+
+        # Perform actual deletions inside temp dir with Trash disabled (no user Trash pollution).
+        with mock.patch.object(libmod, 'TRASH', None), mock.patch.object(libmod, 'OSASCRIPT', None), \
+             mock.patch.object(self.app, 'request_scan'):
+            self.app.control('delete_media', {'kind': 'movie', 'id': by_path[rel_video].id, 'confirm': True})
+            self.assertFalse(os.path.exists(release_dir))
+            self.app.control('delete_media', {'kind': 'movie', 'id': by_path[loose_a].id, 'confirm': True})
+            self.assertFalse(os.path.exists(loose_a))
+            self.assertFalse(os.path.exists(loose_a_sub))
+            self.assertTrue(os.path.exists(loose_b))
+            self.app.control('delete_media', {'kind': 'series', 'id': series.id, 'confirm': True})
+            self.assertFalse(os.path.exists(show_dir))
+            self.assertEqual(self.app.series, [])
 
 
 if __name__ == '__main__':
