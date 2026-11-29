@@ -111,7 +111,7 @@ class SeriesMetadataTest(unittest.TestCase):
             url = req if isinstance(req, str) else req.full_url
             if url.startswith("https://image.tmdb.org/"):
                 return io.BytesIO(b"\xff\xd8\xffjpegdata")
-            if "wikidata.org" in url:
+            if url.startswith("https://www.wikidata.org/"):
                 return io.BytesIO(json.dumps({"entities": {"Q999": {"sitelinks": {"enwiki": {
                     "url": "https://en.wikipedia.org/wiki/Example_Anime"}}}}}).encode())
             raise AssertionError("Unexpected URL: %s" % url)
