@@ -15,13 +15,13 @@ are remembered in this browser. The theme button cycles through **Auto**, **Ligh
 Auto follows the Mac's appearance setting, and the chosen mode is remembered.
 Icon labels appear on hover or keyboard focus; Escape dismisses the label.
 
-The genre, language, age-rating and film-collection menus and searchable actor/director picker
-filter movies at the current location. **No collection** finds entries without a TMDB film
-collection, including unmatched files. Language matches any listed film language. Age ratings are
-TMDB's US certifications (G, PG, PG-13, R, NC-17), listed from least to most restrictive and shown
-beside the year and runtime on cards and detail pages. The theatrical rating is preferred over
-other releases. **No age rating** finds films that are unmatched, unrated (NR) or have no US
-certification on TMDB. Cached movie information that lacks an age-rating check refreshes in the
+The media-type (`All titles`, `Movies`, `Series`), genre, language, age-rating and film-collection menus and searchable actor/director picker
+filter titles at the current location. **No collection** finds entries without a TMDB film
+collection, including unmatched files. Language matches any listed language. Age ratings are
+TMDB's US movie and TV certifications (`G`, `TV-Y`, `TV-Y7`, `TV-G`, `PG`, `TV-PG`, `PG-13`, `TV-14`, `R`, `TV-MA`, `NC-17`), listed from least to most restrictive and shown
+beside the year and runtime/episode count on cards and detail pages. The theatrical rating is preferred over
+other releases for movies. **No age rating** finds titles that are unmatched, unrated (NR) or have no US
+certification. Cached information that lacks an age-rating check refreshes in the
 background to add one. Sort and filter menus follow the
 chosen appearance. Clear a person filter with the single
 clear button inside its field. Watched status and **Show subfolders as collections** sit beside the
@@ -70,7 +70,9 @@ for eight seconds after a change and remains available while it has keyboard foc
 (Ctrl+Z) outside a text field to undo the change. Toggling or
 undoing watched status preserves the TV resume point.
 Open a movie’s detail page to reveal its file in Finder, correct its
-metadata match, or add it to the TV queue. IMDb, Letterboxd and TMDB icons open in new tabs and
+metadata match, add it to the TV queue, or move its folder/files to the Trash (behind a confirmation
+dialog showing the exact paths). Series detail pages offer the same **Delete from disk…** action
+for the entire series folder, and episode detail pages can delete a single episode file. IMDb, Letterboxd and TMDB icons open in new tabs and
 show their names on hover. Known identifiers link to the film directly; missing identifiers use
 a labelled title/year search. A Wikipedia icon appears when the matched film has a verified
 English article. Finishing a later TV playback can mark it watched again.
@@ -83,14 +85,25 @@ use **Library** in the breadcrumb or **Clear filters** to leave it.
 **Runtime** is measured from the file with `ffprobe` (`brew install ffmpeg`). Missing file durations stay
 unknown rather than borrowing the database or TV playback duration.
 
-### Movie information
+### Movie & series information
 
 In **Settings**, paste a **TMDB API Read Access Token** from your
 [TMDB API settings](https://www.themoviedb.org/settings/api). The token stays in an owner-only file
 beside TV Cast’s metadata cache and is never returned to the browser after saving. Requests send
-movie titles and years for matching, not paths or video contents. A saved credential appears as
+titles and years for matching, not paths or video contents. A saved credential appears as
 a read-only masked field; **Replace token** opens an editable field with **Save token** and
 **Cancel**. **Remove token** clears the saved credential while retaining downloaded information.
+
+TV and anime series collapse into a single **Series** card in the combined Library alongside movies.
+Opening a series shows its poster, synopsis, cast, studios, season tabs, and an episode-by-episode list
+with episode titles, synopses, still images (when available), watched toggles, **Play next**, and
+**Queue season**. Series metadata uses TMDB TV first (reusing the same TMDB token) and automatically
+falls back to keyless **MyAnimeList (via Jikan)** for anime not on TMDB or when no TMDB token is set.
+TMDB-matched anime also fetch additional MyAnimeList info (MAL score, rank, studios and direct link)
+in the background whenever available. **IMDb** remains the sole rating and sort metric across movies
+and series; missing IMDb ratings stay blank and sort last, while MAL info is shown additionally where
+available. In a series' **Correct match** dialog, switch between **TMDB TV** and **MyAnimeList (Jikan)**
+(with an optional season number override for single-season folders on TMDB TV).
 
 Movie information and posters download in the background and remain available offline. Matching
 checks complete search results for a unique title/original-title and year, including verified
@@ -143,6 +156,11 @@ Movies/
 ├── Some Saga/                        a folder of movie folders is a collection
 │   ├── Part One (1999)/part.one.mp4
 │   └── Part Two (2002)/part.two.mp4
+├── Example Show/                     multi-season series (Season folders or release-named season folders)
+│   ├── Example Show S01 1080p .../S01E01-Pilot [A1B2C3D4].mkv
+│   └── Example Show S02 1080p .../[Group] Example Show S2 - 01.mkv
+├── Single Season S01 1080p .../      standalone single-season release folder
+│   └── S01E01.mkv
 └── Another.Film.2010.mp4             a loose file: the file name is the title
 ```
 

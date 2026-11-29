@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from tvcast import library
-from tvcast.library import Movie, probe, scan_library
+from tvcast.library import Movie, group_series, parse_episode, parse_season_folder, probe, scan_library
 from tvcast.subtitles import find_subtitles
 
 
@@ -165,6 +165,85 @@ class ScanLibraryTest(LibraryTest):
         movies, problems, _ = scan_library([missing])
         self.assertEqual(movies, [])
         self.assertEqual(problems, {missing: ["folder not found (unmounted drive?)"]})
+
+
+class SeriesScanTest(LibraryTest):
+    def test_multi_season_wrapper_with_release_season_subfolders_unifies_into_one_series(self):
+        touch(self.root, "Example Show", "Example Show S01 1080p Dual Audio BDRip 10 bits DD+ x265-GROUP",
+              "S01E01-First Episode Title [A3B7C38F].mkv")
+        touch(self.root, "Example Show", "Example Show S01 1080p Dual Audio BDRip 10 bits DD+ x265-GROUP",
+              "S01E02-Second Episode [31356291].mkv")
+        touch(self.root, "Example Show", "Example Show S02 1080p WEBRip AAC x265-GROUP",
+              "[GROUP] Romaji Show S2 - 01.mkv")
+        touch(self.root, "Example Show", "Example Show S02 1080p WEBRip AAC x265-GROUP",
+              "[GROUP] Romaji Show S2 - 02.mkv")
+        movies, _, _ = scan_library([self.root])
+        series = group_series(movies)
+        self.assertEqual(len(series), 1)
+        s = series[0]
+        self.assertEqual((s.title, s.collection_path), ("Example Show", self.root))
+        self.assertEqual([(ep.season, ep.episode, ep.episode_title) for ep in s.episodes], [
+            (1, 1, "First Episode Title"),
+            (1, 2, "Second Episode"),
+            (2, 1, None),
+            (2, 2, None),
+        ])
+        self.assertEqual(s.alt_titles, ["Romaji Show"])
+
+    def test_standalone_single_season_release_folder_at_root_and_under_category(self):
+        touch(self.root, "Solo Show S01 1080p Dual Audio BDRip x265-GROUP", "S01E01-Awakening [1234ABCD].mkv")
+        touch(self.root, "Solo Show S01 1080p Dual Audio BDRip x265-GROUP", "S01E02-Journey [5678EF01].mkv")
+        touch(self.root, "Anime", "Another Anime S02 1080p WEBRip AAC x265-GROUP", "[GROUP] Another Romaji S2 - 01.mkv")
+        touch(self.root, "Anime", "Standalone Film (2020).mkv")
+        movies, _, _ = scan_library([self.root])
+        standalone = [m for m in movies if m.media_type == "movie"]
+        self.assertEqual([m.title for m in standalone], ["Standalone Film"])
+        series = {s.title: s for s in group_series(movies)}
+        self.assertEqual(set(series), {"Solo Show", "Another Anime"})
+        self.assertEqual((series["Solo Show"].collection_path, series["Solo Show"].season_hint), (self.root, 1))
+        self.assertEqual((series["Another Anime"].collection_path, series["Another Anime"].season_hint),
+                         (os.path.join(self.root, "Anime"), 2))
+        self.assertEqual(series["Another Anime"].alt_titles, ["Another Romaji"])
+
+    def test_sibling_season_release_folders_in_same_parent_merge(self):
+        touch(self.root, "Example Show S01 1080p BDRip", "S01E01.mkv")
+        touch(self.root, "Example Show S02 1080p WEBRip", "[GROUP] Example Show S2 - 01.mkv")
+        movies, _, _ = scan_library([self.root])
+        series = group_series(movies)
+        self.assertEqual(len(series), 1)
+        self.assertEqual([(ep.season, ep.episode) for ep in series[0].episodes], [(1, 1), (2, 1)])
+
+    def test_standard_tv_fansub_absolute_and_specials_parsing(self):
+        touch(self.root, "Classic Anime", "Season 01", "01 - Pilot.mkv")
+        touch(self.root, "Classic Anime", "Specials", "OVA 01.mkv")
+        touch(self.root, "Long Anime", "[SubsGroup] Long Anime - 105 (1080p) [DEADBEEF].mkv")
+        touch(self.root, "Long Anime", "[SubsGroup] Long Anime - 106v2 (1080p) [CAFEBABE].mkv")
+        touch(self.root, "TV.Drama.S01E01-E02.1080p.mkv")
+        movies, _, _ = scan_library([self.root])
+        series = {s.title: s for s in group_series(movies)}
+        self.assertEqual([(ep.season, ep.episode, ep.episode_title) for ep in series["Classic Anime"].episodes],
+                         [(1, 1, "Pilot"), (0, 1, None)])
+        self.assertEqual([(ep.season, ep.episode) for ep in series["Long Anime"].episodes],
+                         [(None, 105), (None, 106)])
+        self.assertEqual((series["TV Drama"].episodes[0].season, series["TV Drama"].episodes[0].episode,
+                          series["TV Drama"].episodes[0].episode_end), (1, 1, 2))
+
+    def test_episode_and_season_parsers_ignore_years_and_resolutions(self):
+        self.assertIsNone(parse_episode("1917 (2019)"))
+        self.assertIsNone(parse_episode("Film 2049 Edition (2017)"))
+        self.assertIsNone(parse_episode("Some Movie - 1080p"))
+        self.assertIsNone(parse_episode("Some Movie - 2 (2001)"))
+        self.assertEqual(parse_episode("Show.1x04.Title.720p")["episode"], 4)
+        self.assertEqual(parse_season_folder("Season 02"), {"show_title": None, "year": None, "season": 2, "bare": True})
+        self.assertEqual(parse_season_folder("Specials")["season"], 0)
+        self.assertEqual(parse_season_folder("Example Show S01 1080p BDRip")["show_title"], "Example Show")
+
+    def test_lone_movie_with_episode_in_title_inside_year_folder_stays_movie(self):
+        touch(self.root, "Space Saga", "Space Saga Episode 1 (1999)", "Space Saga Episode 1.mkv")
+        touch(self.root, "Space Saga", "Space Saga Episode 2 (2002)", "Space Saga Episode 2.mkv")
+        movies, _, _ = scan_library([self.root])
+        self.assertEqual(group_series(movies), [])
+        self.assertEqual([m.media_type for m in movies], ["movie", "movie"])
 
 
 class ProbeTest(unittest.TestCase):

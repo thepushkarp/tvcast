@@ -271,7 +271,7 @@ class Metadata:
         self.enqueue(movie)
 
     def poster(self, tmdb_id):
-        if not re.fullmatch(r"[1-9]\d*", str(tmdb_id)):
+        if not re.fullmatch(r"(?:(?:tv|jikan)-)?[1-9]\d*(?:-s\d+-e\d+)?", str(tmdb_id)):
             return None
         path = os.path.join(self.directory, str(tmdb_id) + ".jpg")
         return path if os.path.isfile(path) else None

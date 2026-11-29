@@ -16,8 +16,12 @@ from http.server import ThreadingHTTPServer
 from xml.sax.saxutils import escape
 
 from . import burn, discovery, samsung
-from .library import FFPROBE, VIDEO_TYPES, choose_folder, choose_subtitle_file, playability, probe, scan_library
+from .library import (
+    FFPROBE, OSASCRIPT, TRASH, VIDEO_TYPES, choose_folder, choose_subtitle_file, group_series, playability, probe,
+    scan_library, trash_paths,
+)
 from .metadata import Metadata
+from .series_metadata import SeriesMetadata
 from .server import PANEL_HTML, PanelHandler, Stats, StreamHandler
 from .state import State
 from .subtitles import (
@@ -186,6 +190,7 @@ class App:
         self.port = args.port
         self.state = State(args.state)
         self.metadata = Metadata(self.state)
+        self.series_metadata = SeriesMetadata(self.state, self.metadata)
         if self.state.get("libraries") is None:
             seeds = args.library or ["~/Movies"]
             self.state.set("libraries", [os.path.abspath(os.path.expanduser(r)) for r in seeds])
@@ -193,7 +198,7 @@ class App:
         self.remote = samsung.Remote(self.state)
         # Subtitles converted to SubRip for the TV, next to the state file so test daemons keep their own.
         self.subtitle_cache = os.path.join(os.path.dirname(os.path.abspath(self.state.path)), "subtitles")
-        # Guards current, movies, by_id, library_problems, library_private, scanning,
+        # Guards current, movies, by_id, series, series_by_id, library_problems, library_private, scanning,
         # rescan_pending, probing, the playback queue and caffeinate.
         self.lock = threading.RLock()
         # Serialize playback changes across HTTP requests and the monitor. Never hold self.lock
@@ -202,6 +207,7 @@ class App:
         self.queue_error = None
         self.current = None
         self.movies, self.by_id, self.library_problems, self.library_private = [], {}, {}, {}
+        self.series, self.series_by_id = [], {}
         self.scanning = self.rescan_pending = False
         self.probe_queue = queue.Queue()
         self.probing = set()  # paths queued for or under ffprobe
@@ -233,6 +239,8 @@ class App:
         threading.Thread(target=self.metadata.ratings.run, daemon=True).start()
         for _ in range(3):
             threading.Thread(target=self.metadata.run, daemon=True).start()
+        for _ in range(2):
+            threading.Thread(target=self.series_metadata.run, daemon=True).start()
         if FFPROBE:
             threading.Thread(target=self.prober, daemon=True).start()
         else:
@@ -341,11 +349,16 @@ class App:
         try:
             while True:
                 movies, problems, private = scan_library(self.state.get("libraries"))
+                series_list = group_series(movies)
                 for movie in movies:
-                    self.metadata.enqueue(movie)
+                    if movie.media_type == "movie":
+                        self.metadata.enqueue(movie)
+                for series in series_list:
+                    self.series_metadata.enqueue(series)
                 with self.lock:
                     changed = problems != self.library_problems
                     self.movies, self.by_id = movies, {m.id: m for m in movies}
+                    self.series, self.series_by_id = series_list, {s.id: s for s in series_list}
                     self.library_problems, self.library_private = problems, private
                     if FFPROBE:
                         for m in movies:
@@ -387,6 +400,34 @@ class App:
         with self.lock:
             return self.by_id.get(movie_id)
 
+    def lookup_series(self, series_id):
+        with self.lock:
+            return self.series_by_id.get(series_id)
+
+    def _episode_code(self, season, ep_num, ep_end=None):
+        if ep_num is None:
+            return None
+        code = "S%02dE%02d" % (season, ep_num)
+        if ep_end and ep_end > ep_num:
+            code += "-E%02d" % ep_end
+        return code
+
+    def display_title(self, movie):
+        if getattr(movie, "media_type", "movie") != "episode":
+            return movie.title
+        series = self.lookup_series(movie.series_id) if getattr(movie, "series_id", None) else None
+        if series is None:
+            return movie.title
+        _, s_data = self.series_metadata.info(series)
+        ep_info = self.series_metadata.episode_info(series, movie)
+        s_title = s_data.get("title") or series.title
+        code = self._episode_code(ep_info["season"], ep_info["episode"], movie.episode_end)
+        if code and ep_info["title"]:
+            return "%s · %s — %s" % (s_title, code, ep_info["title"])
+        if code:
+            return "%s · %s" % (s_title, code)
+        return "%s · %s" % (s_title, movie.title)
+
     def edit_queue(self, action, body):
         with self.lock:
             items = list(self.state.get("queue"))
@@ -401,7 +442,7 @@ class App:
                 if movie_id not in ids:
                     # Keep the label when a drive is disconnected; unavailable entries remain
                     # visible and removable rather than silently losing the user's queue.
-                    items.append({"id": movie.id, "title": movie.title, "year": movie.year})
+                    items.append({"id": movie.id, "title": self.display_title(movie), "year": movie.year})
             elif action == "queue_clear":
                 items = []
             elif action in ("queue_remove", "queue_move"):
@@ -964,7 +1005,8 @@ class App:
             if not is_samsung(pb.tv):
                 pv_ns = ' xmlns:pv="http://www.pv.com/pvns/"'
                 pv_attrs = ' pv:subtitleFileType="SRT" pv:subtitleFileUri="%s"' % url
-        title = pb.movie.title + (" (%d)" % pb.movie.year if pb.movie.year else "")
+        label = self.display_title(pb.movie)
+        title = label + (" (%d)" % pb.movie.year if pb.movie.year else "")
         didl = (
             '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"'
             ' xmlns:dc="http://purl.org/dc/elements/1.1/"'
@@ -1142,17 +1184,96 @@ class App:
             raise ValueError("%s is unavailable; reconnect its folder or rescan" % movie.title)
         return movie
 
+    def library_series(self, series_id):
+        series = self.lookup_series(series_id)
+        if series is None or series.root not in self.state.get("libraries"):
+            raise ValueError("Series is no longer in the library; rescan and choose it again")
+        return series
+
+    def _poster_url(self, key):
+        if not key:
+            return None
+        poster = self.metadata.poster(key)
+        if not poster:
+            return None
+        try:
+            return "/api/posters/%s?v=%s" % (key, os.stat(poster).st_mtime_ns)
+        except FileNotFoundError:
+            return None  # a refresh can remove artwork between the lookup and stat
+
+    def _episode_record(self, series, ep, series_data, series_poster):
+        saved = self.state.movie(ep.path)
+        probe_data = self.probe_info(ep) or {}
+        ep_info = self.series_metadata.episode_info(series, ep)
+        still_url = self._poster_url(ep_info["still_key"])
+        code = self._episode_code(ep_info["season"], ep_info["episode"], ep.episode_end)
+        ep_title = ep_info["title"]
+        full_title = ("%s · %s" % (code, ep_title)) if (code and ep_title) else (code or ep_title or ep.title)
+        return {
+            "id": ep.id,
+            "kind": "episode",
+            "series_id": series.id,
+            "series_title": series_data.get("title") or series.title,
+            "season": ep_info["season"],
+            "episode": ep_info["episode"],
+            "episode_end": ep.episode_end,
+            "code": code,
+            "episode_title": ep_title,
+            "title": full_title,
+            "file_title": ep.title,
+            "filename": os.path.basename(ep.path),
+            "overview": ep_info["overview"],
+            "air_date": ep_info["air_date"],
+            "score": ep_info["score"],
+            "vote_count": ep_info["vote_count"],
+            "filler": ep_info["filler"],
+            "recap": ep_info["recap"],
+            "imdb_id": ep_info["imdb_id"] or series_data.get("imdb_id"),
+            "still": still_url,
+            "poster": still_url or series_poster,
+            "series_poster": series_poster,
+            "file_runtime_s": probe_data.get("duration"),
+            "watched": saved.get("watched", False),
+            "position": saved.get("position", 0),
+            "saved_duration": saved.get("duration"),
+            "size": ep.size,
+            "problem": playability(probe_data) if probe_data else None,
+        }
+
     def catalogue_movie(self, movie):
         saved = self.state.movie(movie.path)
         probe_data = self.probe_info(movie) or {}
+        if getattr(movie, "media_type", "movie") == "episode" and getattr(movie, "series_id", None):
+            series = self.lookup_series(movie.series_id)
+            if series is not None:
+                s_match, s_data = self.series_metadata.info(series)
+                p_key = self.series_metadata.poster_key(s_match.get("provider"), s_match.get("provider_id"))
+                series_poster = self._poster_url(p_key)
+                record = self._episode_record(series, movie, s_data, series_poster)
+                air_year = int(record["air_date"][:4]) if record.get("air_date") and record["air_date"][:4].isdigit() else None
+                return dict(
+                    record,
+                    root=movie.root,
+                    collection_path=series.collection_path,
+                    year=air_year or s_data.get("year") or series.year,
+                    genres=s_data.get("genres") or [],
+                    languages=s_data.get("languages") or [],
+                    certification=s_data.get("certification"),
+                    directors=s_data.get("directors") or [],
+                    studios=s_data.get("studios") or [],
+                    cast=s_data.get("cast") or [],
+                    characters=s_data.get("characters") or {},
+                    tmdb_id=s_data.get("tmdb_id"),
+                    mal_id=s_data.get("mal_id"),
+                    mal_url=s_data.get("mal_url"),
+                    mal_score=s_data.get("mal_score"),
+                    wikipedia_url=s_data.get("wikipedia_url"),
+                    match=s_match,
+                )
         match, data = self.metadata.info(movie)
         tmdb_id = data.get("tmdb_id")
-        poster = self.metadata.poster(tmdb_id) if tmdb_id else None
-        try:
-            poster_url = "/api/posters/%s?v=%s" % (tmdb_id, os.stat(poster).st_mtime_ns) if poster else None
-        except FileNotFoundError:
-            poster_url = None  # a refresh can remove artwork between the lookup and stat
-        return dict(data, id=movie.id, root=movie.root, collection_path=movie.collection_path,
+        poster_url = self._poster_url(tmdb_id)
+        return dict(data, kind="movie", id=movie.id, root=movie.root, collection_path=movie.collection_path,
                     title=data.get("title") or movie.title,
                     year=data.get("year") or movie.year, file_title=movie.title,
                     filename=os.path.basename(movie.path), file_runtime_s=probe_data.get("duration"),
@@ -1161,29 +1282,134 @@ class App:
                     problem=playability(probe_data) if probe_data else None,
                     match=match, poster=poster_url)
 
+    def catalogue_series(self, series, include_seasons=False):
+        match, data = self.series_metadata.info(series)
+        p_key = self.series_metadata.poster_key(match.get("provider"), match.get("provider_id"))
+        poster_url = self._poster_url(p_key)
+        season_names = {
+            s["season_number"]: s.get("name")
+            for s in (data.get("seasons_summary") or [])
+            if isinstance(s, dict) and type(s.get("season_number")) is int
+        }
+        grouped = {}
+        watched_count = 0
+        total_runtime = 0.0
+        has_runtime = False
+        in_progress_ep = None
+        first_unwatched_ep = None
+        first_ep = None
+        for ep in series.episodes:
+            rec = self._episode_record(series, ep, data, poster_url)
+            s_num = rec["season"]
+            grouped.setdefault(s_num, []).append(rec)
+            if first_ep is None:
+                first_ep = rec
+            if rec["watched"]:
+                watched_count += 1
+            else:
+                if first_unwatched_ep is None:
+                    first_unwatched_ep = rec
+                if in_progress_ep is None and rec["position"] >= RESUME_MIN:
+                    in_progress_ep = rec
+            if rec["file_runtime_s"]:
+                total_runtime += rec["file_runtime_s"]
+                has_runtime = True
+        episode_count = len(series.episodes)
+        regular_seasons = [s for s in grouped if s != 0]
+        season_count = len(regular_seasons) or len(grouped)
+        next_ep = in_progress_ep or first_unwatched_ep or first_ep
+        next_label = None
+        if next_ep:
+            prefix = "Resume" if (in_progress_ep and next_ep["id"] == in_progress_ep["id"]) else "Play"
+            next_label = "%s %s" % (prefix, next_ep["code"] or next_ep["title"])
+        summary = {
+            "kind": "series",
+            "id": series.id,
+            "root": series.root,
+            "collection_path": series.collection_path,
+            "title": data.get("title") or series.title,
+            "file_title": series.title,
+            "original_title": data.get("original_title") or "",
+            "year": data.get("year") or series.year,
+            "end_year": data.get("end_year"),
+            "status": data.get("status") or "",
+            "overview": data.get("overview") or "",
+            "genres": data.get("genres") or [],
+            "languages": data.get("languages") or [],
+            "certification": data.get("certification"),
+            "directors": data.get("directors") or [],
+            "studios": data.get("studios") or [],
+            "cast": data.get("cast") or [],
+            "characters": data.get("characters") or {},
+            "score": data.get("score"),
+            "vote_count": data.get("vote_count") or 0,
+            "provider": match.get("provider"),
+            "tmdb_id": data.get("tmdb_id"),
+            "imdb_id": data.get("imdb_id"),
+            "wikidata_id": data.get("wikidata_id"),
+            "wikipedia_url": data.get("wikipedia_url"),
+            "mal_id": data.get("mal_id"),
+            "mal_url": data.get("mal_url"),
+            "mal_score": data.get("mal_score"),
+            "mal_scored_by": data.get("mal_scored_by") or 0,
+            "mal_rank": data.get("mal_rank"),
+            "match": match,
+            "poster": poster_url,
+            "season_hint": series.season_hint,
+            "season_count": season_count,
+            "episode_count": episode_count,
+            "watched_count": watched_count,
+            "watched": episode_count > 0 and watched_count == episode_count,
+            "in_progress": (0 < watched_count < episode_count) or (in_progress_ep is not None),
+            "next_episode_id": next_ep["id"] if next_ep else None,
+            "next_episode_season": next_ep["season"] if next_ep else None,
+            "next_episode_label": next_label,
+            "next_episode_problem": next_ep["problem"] if next_ep else None,
+            "file_runtime_s": total_runtime if has_runtime else None,
+        }
+        if include_seasons:
+            season_order = sorted(grouped.keys(), key=lambda s: (1 if s == 0 else 0, s))
+            summary["seasons"] = [
+                {
+                    "season": s_num,
+                    "name": season_names.get(s_num) or ("Specials" if s_num == 0 else "Season %d" % s_num),
+                    "watched_count": sum(1 for e in grouped[s_num] if e["watched"]),
+                    "episodes": grouped[s_num],
+                }
+                for s_num in season_order
+            ]
+        return summary
+
     def catalogue(self):
         """Local state only: browsing must never wait for TV status or metadata requests."""
         libraries = self.state.get("libraries")
         with self.lock:
-            movies = [m for m in self.movies if m.root in libraries]
+            movies = [m for m in self.movies if m.root in libraries and getattr(m, "media_type", "movie") == "movie"]
+            series_list = [s for s in self.series if s.root in libraries]
             problems, private = dict(self.library_problems), dict(self.library_private)
             scanning, checking = self.scanning, len(self.probing)
         folders = {}
-        for movie in movies:
-            path = movie.collection_path
-            while path != movie.root and path not in folders:
+        for item in movies + series_list:
+            path = item.collection_path
+            while path != item.root and path not in folders:
                 parent = os.path.dirname(path)
                 if parent == path:
                     break
-                folders[path] = {"id": path, "name": os.path.basename(path), "parent": parent, "root": movie.root}
+                folders[path] = {"id": path, "name": os.path.basename(path), "parent": parent, "root": item.root}
                 path = parent
+        meta_status = dict(self.metadata.status())
+        s_status = self.series_metadata.status()
+        meta_status["series_pending"] = s_status["pending"]
+        meta_status["series_error"] = s_status["error"]
+        meta_status["jikan_error"] = s_status["jikan_error"]
         return {
             "library": [self.catalogue_movie(m) for m in movies],
+            "series": [self.catalogue_series(s) for s in series_list],
             "folders": sorted(folders.values(), key=lambda folder: folder["name"].casefold()),
             "libraries": [{"path": p, "name": os.path.basename(p), "problems": problems.get(p, []),
                            "private": private.get(p, [])} for p in libraries],
             "scanning": scanning, "checking": checking, "ffprobe": bool(FFPROBE),
-            "metadata": self.metadata.status(), "selected": self.state.get("tv"),
+            "metadata": meta_status, "selected": self.state.get("tv"),
             "queue": self.state.get("queue"),
         }
 
@@ -1196,6 +1422,105 @@ class App:
         if result.returncode:
             raise RuntimeError("Cannot %s %s: %s" % ("reveal" if reveal else "open", movie.title,
                                result.stderr.strip() or "choose a default player in Finder’s Get Info"))
+
+    @staticmethod
+    def _path_inside(path, folder):
+        real_folder = os.path.realpath(folder)
+        real_path = os.path.realpath(path)
+        return real_path == real_folder or real_path.startswith(real_folder.rstrip(os.sep) + os.sep)
+
+    def _delete_plan(self, kind, item_id):
+        """Compute exact folders/files to delete for a movie, episode, or series without modifying disk."""
+        if kind not in ("movie", "series"):
+            raise ValueError("kind must be movie or series")
+        with self.lock:
+            all_movies = list(self.movies)
+            playing_id = self.current.movie.id if self.current else None
+            burning_ids = {mid for mid, job in self.burns.items() if job.get("running")}
+        if kind == "movie":
+            movie = self.library_movie(item_id, require_file=True)
+            if movie.id == playing_id:
+                raise ValueError("%s is currently playing on the TV; stop it first" % self.display_title(movie))
+            if movie.id in burning_ids:
+                raise ValueError("A copy of %s is currently being made" % self.display_title(movie))
+            folder = os.path.dirname(movie.path)
+            is_episode = getattr(movie, "media_type", "movie") == "episode"
+            others_in_folder = any(m.path != movie.path and self._path_inside(m.path, folder) for m in all_movies)
+            if not is_episode and folder != movie.root and self._path_inside(folder, movie.root) and not others_in_folder:
+                targets = [folder]
+            else:
+                targets = [movie.path] + [
+                    sub["path"] for sub in movie.subs
+                    if self._path_inside(sub["path"], folder) and os.path.isfile(sub["path"])
+                ]
+            return {
+                "kind": "episode" if is_episode else "movie",
+                "title": self.display_title(movie),
+                "root": movie.root,
+                "targets": targets,
+                "ids": [movie.id],
+                "file_count": 1,
+                "total_bytes": movie.size,
+                "uses_trash": bool(TRASH or OSASCRIPT),
+                "series_id": getattr(movie, "series_id", None),
+            }
+        series = self.library_series(item_id)
+        ep_ids = {ep.id for ep in series.episodes}
+        if playing_id in ep_ids:
+            raise ValueError("An episode of %s is currently playing on the TV; stop it first" % series.title)
+        if ep_ids & burning_ids:
+            raise ValueError("An episode of %s is currently having subtitles burned in" % series.title)
+        ep_paths = {ep.path for ep in series.episodes}
+        targets = []
+        if os.path.isdir(series.key) and series.key != series.root and self._path_inside(series.key, series.root):
+            others = any(m.path not in ep_paths and self._path_inside(m.path, series.key) for m in all_movies)
+            if not others:
+                targets = [series.key]
+        if not targets:
+            seen_dirs = set()
+            for ep in series.episodes:
+                d = os.path.dirname(ep.path)
+                if d != series.root and self._path_inside(d, series.root):
+                    if d in seen_dirs:
+                        continue
+                    others = any(m.path not in ep_paths and self._path_inside(m.path, d) for m in all_movies)
+                    if not others:
+                        seen_dirs.add(d)
+                        targets.append(d)
+                        continue
+                targets.append(ep.path)
+                for sub in ep.subs:
+                    if self._path_inside(sub["path"], d) and os.path.isfile(sub["path"]) and sub["path"] not in targets:
+                        targets.append(sub["path"])
+        _, s_data = self.series_metadata.info(series)
+        return {
+            "kind": "series",
+            "title": s_data.get("title") or series.title,
+            "root": series.root,
+            "targets": targets,
+            "ids": [ep.id for ep in series.episodes],
+            "file_count": len(series.episodes),
+            "total_bytes": sum(ep.size for ep in series.episodes),
+            "uses_trash": bool(TRASH or OSASCRIPT),
+            "series_id": series.id,
+        }
+
+    def delete_media(self, kind, item_id):
+        plan = self._delete_plan(kind, item_id)
+        used_trash = trash_paths(plan["targets"], plan["root"])
+        removed_ids = set(plan["ids"])
+        with self.lock:
+            self.movies = [m for m in self.movies if m.id not in removed_ids]
+            self.by_id = {m.id: m for m in self.movies}
+            self.series = group_series(self.movies)
+            self.series_by_id = {s.id: s for s in self.series}
+            items = self.state.get("queue")
+            remaining = [item for item in items if item["id"] not in removed_ids]
+            if remaining != items:
+                self.state.set("queue", remaining)
+        log("%s %s (%s)" % ("trashed" if used_trash else "deleted", plan["title"], ", ".join(plan["targets"])))
+        self.request_scan()
+        return {"ok": True, "trashed": used_trash, "targets": plan["targets"], "series_id": plan["series_id"]}
 
     def movie_info(self, movie, copied=None):
         """The panel's record of movie; copied is the set of movie ids with copies (status() scans
@@ -1210,7 +1535,7 @@ class App:
         return {
             "id": movie.id,
             "group": movie.group,
-            "title": movie.title,
+            "title": self.display_title(movie),
             "year": movie.year,
             "subs": {"count": len(tracks) + len(embedded), "languages": sorted(languages - {None})},
             "copy": movie.id in (copied if copied is not None else {c["id"] for c in self.copies()}),
@@ -1242,7 +1567,7 @@ class App:
                 groups.append({"id": m.group, "name": os.path.basename(m.group) or m.group, "collection": m.group != m.root})
         out = {
             "now": None if pb is None else {
-                "id": pb.movie.id, "title": pb.movie.title, "year": pb.movie.year,
+                "id": pb.movie.id, "title": self.display_title(pb.movie), "year": pb.movie.year,
                 "file": os.path.basename(pb.movie.path), "subtitles": self.subtitle_status(pb),
             },
             "queue": [dict(item, available=item["id"] in available) for item in queued],
@@ -1287,10 +1612,68 @@ class App:
     def control(self, action, body):
         if action in ("open_local", "reveal"):
             self.open_local(self.library_movie(str(body["id"]), require_file=True), reveal=action == "reveal")
+        elif action == "delete_preview":
+            plan = self._delete_plan(str(body.get("kind", "")), str(body.get("id", "")))
+            return {k: plan[k] for k in ("kind", "title", "targets", "file_count", "total_bytes", "uses_trash", "series_id")}
+        elif action == "delete_media":
+            if body.get("confirm") is not True:
+                raise ValueError("Deletion requires explicit confirmation")
+            return self.delete_media(str(body.get("kind", "")), str(body.get("id", "")))
         elif action == "watched":
             if type(body.get("watched")) is not bool:
                 raise ValueError("watched must be true or false")
             self.state.update_movie(self.library_movie(str(body["id"])).path, watched=body["watched"])
+        elif action == "watched_batch":
+            updates = body.get("updates")
+            if not isinstance(updates, list) or not updates:
+                raise ValueError("updates must be a non-empty list")
+            resolved = []
+            for entry in updates:
+                if not isinstance(entry, dict) or type(entry.get("watched")) is not bool:
+                    raise ValueError("each update needs an id and boolean watched value")
+                resolved.append((self.library_movie(str(entry["id"])), entry["watched"]))
+            for movie, flag in resolved:
+                self.state.update_movie(movie.path, watched=flag)
+        elif action == "series_watched":
+            if type(body.get("watched")) is not bool:
+                raise ValueError("watched must be true or false")
+            series = self.library_series(str(body["id"]))
+            season = body.get("season")
+            if season is not None and (type(season) is not int or season < 0):
+                raise ValueError("season must be a non-negative integer")
+            previous = []
+            for ep in series.episodes:
+                if season is not None:
+                    ep_season = self.series_metadata.episode_info(series, ep)["season"]
+                    if ep_season != season:
+                        continue
+                previous.append({"id": ep.id, "watched": bool(self.state.movie(ep.path).get("watched", False))})
+                self.state.update_movie(ep.path, watched=body["watched"])
+            return {"ok": True, "previous": previous}
+        elif action == "series_queue":
+            series = self.library_series(str(body["id"]))
+            season = body.get("season")
+            if season is not None and (type(season) is not int or season < 0):
+                raise ValueError("season must be a non-negative integer")
+            unwatched_only = bool(body.get("unwatched_only", False))
+            with self.lock:
+                items = list(self.state.get("queue"))
+                ids = {item["id"] for item in items}
+                playing_id = self.current.movie.id if self.current else None
+                added = 0
+                for ep in series.episodes:
+                    if season is not None and self.series_metadata.episode_info(series, ep)["season"] != season:
+                        continue
+                    if unwatched_only and self.state.movie(ep.path).get("watched", False):
+                        continue
+                    if ep.id in ids or ep.id == playing_id:
+                        continue
+                    items.append({"id": ep.id, "title": self.display_title(ep), "year": ep.year})
+                    ids.add(ep.id)
+                    added += 1
+                self.state.set("queue", items)
+                self.queue_error = None
+            return {"ok": True, "added": added}
         elif action == "history_remove":
             self.state.clear_history(self.library_movie(str(body["id"])).path)
         elif action == "history_clear":
@@ -1298,17 +1681,29 @@ class App:
         elif action == "metadata_configure":
             self.metadata.configure(body["token"])
             with self.lock:
-                movies = list(self.movies)
+                movies = [m for m in self.movies if getattr(m, "media_type", "movie") == "movie"]
+                series_list = list(self.series)
             self.metadata.retry_missing(movies)
+            for s in series_list:
+                match, data = self.series_metadata.info(s)
+                if not data or match.get("status") in ("error", "unmatched"):
+                    self.series_metadata.enqueue(s, refresh=True)
         elif action == "metadata_refresh_all":
-            if not self.metadata.status()["configured"]:
-                raise ValueError("Add a TMDB Read Access Token in Settings first")
             with self.lock:
-                movies = list(self.movies)
+                movies = [m for m in self.movies if getattr(m, "media_type", "movie") == "movie"]
+                series_list = list(self.series)
+            configured = self.metadata.status()["configured"]
+            if not configured and not series_list:
+                raise ValueError("Add a TMDB Read Access Token in Settings first")
             with self.metadata.lock:
                 self.metadata.paused = False
-            for movie in movies:
-                self.metadata.enqueue(movie, refresh=True)
+            with self.series_metadata.lock:
+                self.series_metadata.jikan_paused = False
+            if configured:
+                for movie in movies:
+                    self.metadata.enqueue(movie, refresh=True)
+            for s in series_list:
+                self.series_metadata.enqueue(s, refresh=True)
         elif action == "metadata_search":
             return self.metadata.search(body.get("title"), body.get("year"))
         elif action == "metadata_match":
@@ -1320,6 +1715,29 @@ class App:
             with self.metadata.lock:
                 self.metadata.paused = False
             self.metadata.enqueue(movie, refresh=True)
+        elif action == "series_search":
+            return self.series_metadata.search(body.get("provider") or "tmdb_tv", body.get("title"), body.get("year"))
+        elif action == "series_match":
+            series = self.library_series(str(body["id"]))
+            season_override = body.get("season_override")
+            if season_override == "":
+                season_override = None
+            elif season_override is not None and type(season_override) is not int:
+                if str(season_override).isdigit():
+                    season_override = int(season_override)
+                else:
+                    raise ValueError("Season override must be a number")
+            self.series_metadata.correct(series, body.get("provider"), body.get("provider_id"),
+                                         season_override=season_override)
+        elif action == "series_refresh":
+            series = self.library_series(str(body["id"]))
+            if self.state.series(series.key).get("match", {}).get("source") == "none":
+                raise ValueError("This series is set to Leave unmatched; use Correct match first")
+            with self.metadata.lock:
+                self.metadata.paused = False
+            with self.series_metadata.lock:
+                self.series_metadata.jikan_paused = False
+            self.series_metadata.enqueue(series, refresh=True)
         elif action == "open":
             subtitle, style = body.get("subtitle"), body.get("burn")
             if style not in (None, "hls", "copy"):
