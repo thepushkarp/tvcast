@@ -92,9 +92,9 @@ doesn't lose the TV or its pairing.
 
 ## Things that look odd but are on purpose
 
-- **Apple's `/usr/bin/python3` only (3.9, standard library).** The TV connects *to* the Mac to
-  download the video, and the macOS firewall lets Apple-signed programs accept that without a
-  prompt. A background service can't answer a prompt. The installed CLI re-executes through
+- **The service runs on Apple's `/usr/bin/python3` (3.9, standard library).** The TV connects
+  *to* the Mac to download the video, and the macOS firewall lets Apple-signed programs accept
+  that without a prompt. A background service can't answer a prompt. The installed CLI re-executes through
   this interpreter; the login service points to the bootstrap inside the installed package.
 - **`-I` and the `sys.path` line in `tv`.** Isolated mode ignores the user's Python environment,
   but it also drops the script's own folder from the import path. The packaged launcher adds

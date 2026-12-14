@@ -100,6 +100,11 @@ Stop any active cast, then run `uv tool upgrade tvcast` (or `pipx upgrade tvcast
 `tv install` to restart the login service with the installed version. `tv --version` shows the
 CLI version. Settings, pairing and playback history stay in Application Support.
 
+TV Cast now needs Python 3.10 or newer in its environment. An install made on the Mac's
+Python 3.9 stays on its last compatible version when upgraded; build it again on a newer Python
+with `uv tool upgrade --python '>=3.10' tvcast` (or `pipx install --force --python python3.13 tvcast`),
+then run `tv install`.
+
 Before removing the package, run `tv uninstall`, then `uv tool uninstall tvcast` or
 `pipx uninstall tvcast`.
 
